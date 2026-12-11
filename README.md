@@ -1,4 +1,24 @@
-# Full list of installed packages
+# Docker package versions - project 2026_00035
+
+Generated: 2026-12-04 12:22 UTC (output of `R_workflow/docker_package_versions.R`, run INSIDE the container).
+
+## Container
+
+- Container name: `mixomics`
+- Image: `mixomicsteam/mixomics:github`
+- Image ID: `sha256:855a0a51c337901485785f3e23435e12a1645c8cb2950d26d9c8d9d9d4474b17`
+- Image created: 2026-06-18T12:44:02.492231984Z
+- OS: Ubuntu 24.04.4 LTS
+- R version 4.6.0 (2026-04-24)
+- Platform: x86_64-pc-linux-gnu
+- BLAS: /usr/lib/x86_64-linux-gnu/openblas-pthread/libblas.so.3
+- LAPACK: /usr/lib/x86_64-linux-gnu/openblas-pthread/libopenblasp-r0.3.26.so
+- Locale: en_US.UTF-8 | Timezone: Etc/UTC
+- Pandoc: 3.9.0.2
+- RNG used by the workflow: L'Ecuyer-CMRG, seed 123
+- Installed packages (total): 529
+
+## Full list of installed packages
 
 | Package | Version | Source |
 |---|---|---|
