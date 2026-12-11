@@ -1,4 +1,4 @@
-# Docker package versions - project 2026_00035
+# Integrated faecal microbiota and metabolome profiling identifies differential signatures in colorectal adenomas - Code availability
 
 Generated: 2026-12-04 12:22 UTC (output of `R_workflow/docker_package_versions.R`, run INSIDE the container).
 
