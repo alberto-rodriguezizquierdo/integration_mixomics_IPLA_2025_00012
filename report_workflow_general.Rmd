@@ -1,0 +1,313 @@
+---
+title: "Bioinformatics Hub Report - General workflow (DIABLO, Spearman, nested CV / bootstrap)"
+output:
+  html_document:
+    css: biohub_style.css
+    toc: true
+    toc_float: true
+params:
+  job_id: "2026_00035"
+  mgx_mode: "corrected"          # "corrected" (16S table verified against the BIOM) | "asis" (table exactly as in the original Rmd)
+  levels: !r c("family", "genus")
+  tune_diablo: FALSE             # FALSE: reuse the keepX of the stored baseline (original tuning, seed 123); TRUE: re-run tune.block.splsda
+  nrepeat_diablo: 50             # repeats of tune.block.splsda / perf (original = 50)
+  B_perm: 5000                   # label permutations of the CA-vs-NP correlation contrast
+  B_boot: 1000                   # stratified bootstrap resamples (correlations and networks)
+  K_edges: 30                    # top-K edges of the group networks (original rule)
+  cores: 18                      # 18 reproduces the chunking/seeds of the stored results; 1 = serial (same estimands, different chunking)
+  recompute_nested_cv: FALSE     # TRUE: re-run the nested CV (hours); FALSE: read the stored nested-CV predictions
+  R_outer: 2                     # outer repeats if recompute_nested_cv = TRUE (original = 50)
+  inner_nrepeat: 1               # inner tuning repeats if recompute_nested_cv = TRUE (original run: see logs/02_nested_cv_main.log)
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.align = "center", out.width = "92%", dpi = 110)
+suppressMessages({ library(tidyverse); library(knitr); library(mixOmics); library(patchwork) })
+Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1")
+RNGkind("L'Ecuyer-CMRG"); SEED <- 123L; set.seed(SEED)
+
+## Paths (inside the `mixomics` container)
+PROJ <- "/mnt/data/facility/2026_00035"; DATA <- file.path(PROJ, "data"); REV <- file.path(PROJ, "Revision_Manuscript")
+RES  <- file.path(REV, "03_results")                       # stored results of the revision (read-only here)
+WFR  <- file.path(PROJ, "response_reviewer/scripts/R_workflow")                      # the 9 function scripts
+WFOUT <- file.path(PROJ, "R_workflow_output"); for (d in c("tables", "figures")) dir.create(file.path(WFOUT, d), recursive = TRUE, showWarnings = FALSE)
+
+## The 9 function scripts (order matters only for readability: every file is self-contained apart from the documented dependencies)
+SCRIPTS <- c("analysis-diablo", "stats-diablo", "plot-diablo", "stats-spearman", "analysis-spearman", "plot-spearman",
+             "stats-cv-bootstrap", "analysis-cv-bootstrap", "plot-cv-bootstrap")
+for (s in SCRIPTS) source(file.path(WFR, paste0(s, ".R")))
+CHECKS <- character(); chk <- function(ok, msg) { CHECKS <<- c(CHECKS, sprintf("[%s] %s", if (isTRUE(ok)) "OK  " else "FAIL", msg)); invisible(ok) }
+mode <- params$mgx_mode; LV <- params$levels
+```
+
+# Purpose and scope
+
+This report is the **general workflow** of project 2026_00035: it chains, in the order of the original Rmd (`report_2026_00018_spearman_corr.Rmd`), the data loading and preprocessing, the DIABLO integration, the group-specific Spearman cross-omics networks, and the validation / bootstrap analyses added during the revision. Every analytical step is a call to a function stored in one of nine scripts (`R_workflow/`), classified by **analysis** (build / fit), **stats** (estimators, tests, metrics) and **plot**, within three branches: **diablo**, **spearman**, **cv-bootstrap**.
+
+The report distinguishes what is **recomputed here** from what is **read from the stored revision results** (parameters above). Nothing is simulated. Interpretation rules that apply throughout:
+
+* DIABLO is the integration tool; selected variables are *supervised* (selected to separate CA/NP), so correlations among them are exploratory.
+* AUROC from `compute_diablo_roc_auc()` is **apparent** (fitted-model scores, training data). Validated performance comes only from the nested CV.
+* Family and genus results derive from the same sequencing data: they are two resolutions of one dataset, **not** independent validations.
+* Spearman correlations, DIABLO loadings and SPRING partial correlations are different quantities and are never interchanged.
+
+# Function inventory by script
+
+```{r inventory}
+defs <- function(f) { ex <- parse(file.path(WFR, paste0(f, ".R")), keep.source = FALSE)
+  nm <- vapply(ex, function(e) if (is.call(e) && as.character(e[[1]])[1] %in% c("<-", "=") && is.call(e[[3]]) && identical(e[[3]][[1]], as.name("function"))) as.character(e[[2]]) else NA_character_, "")
+  nm[!is.na(nm)] }
+inv <- do.call(rbind, lapply(SCRIPTS, function(f) { d <- defs(f); data.frame(script = paste0(f, ".R"), n_functions = length(d), functions = paste(d, collapse = ", ")) }))
+kable(inv, caption = "Top-level functions defined in each script (parsed from the files).")
+```
+
+# 1. Data loading and original preprocessing (analysis-diablo.R)
+
+`load_inputs()` -> `aggregate_taxa()` -> `metabo_global_norm()` (MetaboAnalystR: KNN imputation, quantile normalisation, generalised log, autoscaling; fitted on all 54 samples, as in the original) -> `build_original_blocks()` (prevalence filter >= 1% in >= 2 CA/NP samples, pseudocount 1e-6, CLR, near-zero-variance filters). This is the **original** (global) pipeline: its preprocessing uses all samples and is not leakage-free; the leakage-free version (`learn_*` / `apply_*`) is used in the nested CV and in the all-pairs correlation table.
+
+```{r data}
+inp <- load_inputs(mode)
+mn  <- metabo_global_norm(inp, workdir = file.path(WFOUT, "_metaboanalyst_work"))
+W <- list()
+for (lvl in LV) {
+  Rm <- suppressWarnings(aggregate_taxa(inp$metagenomics_final, lvl))
+  bl <- build_original_blocks(Rm, mn$norm, inp$metadata)
+  W[[lvl]] <- list(X = bl$X, Y = bl$Y, Rm = Rm)
+}
+audit <- bind_rows(lapply(LV, function(l) check_blocks(W[[l]]$X, W[[l]]$Y) %>% mutate(level = l, .before = 1)))
+kable(audit, caption = "Block integrity checks (IDs, NA, constant variables, duplicates).")
+chk(all(audit$n_NA == 0 & audit$ids_identical_across_blocks & audit$Y_length_matches & audit$n_dup_ids == 0), "data: IDs aligned across blocks, no NA, no duplicated IDs")
+
+## Cross-check against the baseline objects stored by the revision (same mode)
+for (lvl in LV) {
+  f <- file.path(RES, "validation/baseline", paste0("baseline_", mode, "_", lvl, ".rds"))
+  if (file.exists(f)) { b <- readRDS(f)
+    same_m <- isTRUE(all.equal(unclass(as.matrix(W[[lvl]]$X$metagenomics)), unclass(as.matrix(b$X$metagenomics)), check.attributes = FALSE, tolerance = 1e-8))
+    same_e <- isTRUE(all.equal(as.matrix(W[[lvl]]$X$metabolomics), as.matrix(b$X$metabolomics), check.attributes = FALSE, tolerance = 1e-8))
+    chk(same_m && same_e && identical(as.character(W[[lvl]]$Y), as.character(b$Y)), paste0("data (", lvl, "): rebuilt blocks equal the stored baseline blocks")) }
+}
+```
+
+# 2. DIABLO (analysis-diablo / stats-diablo / plot-diablo)
+
+`fit_diablo()` reproduces the Rmd block (`tune.block.splsda` -> `block.splsda` -> `perf`, seed 123, 2 components, design 0.3, `centroids.dist`). With `tune_diablo = FALSE` the keepX of the stored original tuning are reused, so the final model is the original one; `perf()` is recomputed. **Note:** tuning and `perf()` use the same 45 samples, so the BER below is an *internal* estimate with optimistic bias, not an independent validation (see section 5).
+
+```{r diablo}
+design <- design_matrix(PAR$design)
+D <- list()
+for (lvl in LV) {
+  X <- W[[lvl]]$X; Y <- W[[lvl]]$Y
+  kx <- if (params$tune_diablo) NULL else readRDS(file.path(RES, "validation/baseline", paste0("baseline_", mode, "_", lvl, ".rds")))$final$keepX
+  fit <- fit_diablo(X, Y, design, ncomp = PAR$ncomp, keepX = kx, nrepeat = params$nrepeat_diablo, seed = SEED)
+  D[[lvl]] <- fit
+}
+ber <- bind_rows(lapply(LV, function(l) diablo_ber_table(D[[l]]$perf, comps = 1:2) %>% mutate(level = l, .before = 1)))
+kable(ber, digits = 3, caption = "BER / overall error from perf() (repeated 5-fold CV on the same 45 samples; mean and SD over repeats). Correct extraction (extract_diablo_ber).")
+sig <- bind_rows(lapply(LV, function(l) diablo_signature_table(D[[l]]$final) %>% mutate(level = l, .before = 1)))
+write.csv(sig, file.path(WFOUT, "tables/diablo_signature.csv"), row.names = FALSE)
+kable(sig %>% count(level, Layer, Component, name = "n_selected"), caption = "Variables selected by the final DIABLO model.")
+chk(!anyNA(ber$BER), "diablo: BER table without NA")
+```
+
+```{r diablo-plots, fig.width=10, fig.height=6, results='asis'}
+for (lvl in LV) {
+  fin <- D[[lvl]]$final; cat("\n\n## DIABLO - ", lvl, "\n\n", sep = "")
+  p <- plotIndivGGplot(fin, comp = c(1, 2), block = "metagenomics", group = fin$Y, ellipse = TRUE, legend = TRUE, title = "metataxonomics") +
+       plotIndivGGplot(fin, comp = c(1, 2), block = "metabolomics", group = fin$Y, ellipse = TRUE, legend = TRUE, title = "metabolomics")
+  p <- tag_panels_paren(p)   # A), B) panel labels (CSBJ format)
+  print(p); ggsave(file.path(WFOUT, "figures", paste0("plotIndiv_", lvl, ".png")), p, width = 8, height = 6, dpi = 150)
+  print(plotLoadingsGGplot(fin, block = "metagenomics", comp = 1, ndisplay = 15, title = paste0("Metataxonomics (", lvl, ") - comp 1")) +
+        plotLoadingsGGplot(fin, block = "metabolomics", comp = 1, ndisplay = 15, title = "Metabolomics - comp 1"))
+  print(plotDiabloPairsGGplot(fin, ncomp = 1, legend = TRUE, legend.ncol = 2))
+  print(networkGGplot(fin, blocks = c("metagenomics", "metabolomics"), comp = list(metagenomics = 1:2, metabolomics = 1:2), cutoff = 0.5,
+                      node.importance = "strength", size.node.range = c(3, 22), edge.width.range = c(0.3, 3.5), cex.node.name = 4.5, alpha.node = 1, plot.title = "DIABLO relevance network"))
+}
+```
+
+## Apparent AUROC (training data)
+
+`compute_diablo_roc_auc()` takes the scores of the **fitted** model (`final.diablo$variates`) and applies `max(auc, 1 - auc)`. Both choices make the value an apparent, optimistically biased discrimination; the table is shown only to contrast it with the out-of-fold AUROC of section 5.
+
+```{r apparent-roc, fig.width=10, fig.height=5}
+apparent <- bind_rows(lapply(LV, function(l) {
+  r <- compute_diablo_roc_auc(D[[l]]$final, W[[l]]$Y, blocks = c("metagenomics", "metabolomics"), roc.comp = c(1, 2), positive_class = "CA")
+  r$auc %>% mutate(level = l, .before = 1) }))
+kable(apparent, digits = 3, caption = "APPARENT (training) AUROC of the fitted DIABLO model; not a validation.")
+for (l in LV) {   # apparent ROC curves (supplementary figure); block names relabelled for display only
+  r <- compute_diablo_roc_auc(D[[l]]$final, W[[l]]$Y, blocks = c("metagenomics", "metabolomics"), roc.comp = c(1, 2), positive_class = "CA")
+  print(plot_diablo_roc_auc_display(r, title = paste0("DIABLO apparent AUROC (training data) - ", l, " level")))
+}
+```
+
+# 3. Group-specific Spearman cross-omics networks (analysis-spearman / plot-spearman)
+
+Nodes = variables selected by DIABLO (components 1-2); edges = the top-K |Spearman rho| pairs within CA and within NP (original rule, K = `r params$K_edges`). `run_spearman_diablo_network()` returns the graph, the edge table (rho, p, BH over the pairs of that group's DIABLO set) and eigenvector centrality; `plot_spring_network()` only draws that object.
+
+```{r spearman-nets, fig.width=11, fig.height=8, results='asis'}
+NET <- list(); TOP <- list()
+for (lvl in LV) {
+  X <- W[[lvl]]$X; md <- inp$metadata; cat("\n\n## Networks - ", lvl, "\n\n", sep = "")
+  for (g in c("CA", "NP")) {
+    NET[[paste(lvl, g)]] <- run_spearman_diablo_network(X$metagenomics, X$metabolomics, md, g, D[[lvl]]$final, ncomp_use = 1:2, cor_cutoff = NULL, fdr_cutoff = NULL, top_edges = params$K_edges)
+    TOP[[paste(lvl, g)]] <- make_spearman_edge_table(NET[[paste(lvl, g)]], g, top_n = params$K_edges) %>% mutate(level = lvl, .before = 1)
+    print(plot_spring_network(NET[[paste(lvl, g)]], title = paste0(g, " cross-omics network (", lvl, ")"), only_cross_layer = TRUE, min_abs_weight = 0, show_all_labels = TRUE,
+                              node_alpha = 0.6, label_size = 4, node_size_range = c(2, 24), cluster_method = "louvain", edge_width_legend = "Spearman rho",
+                              edge_colour_legend = "Correlation sign", positive_label = "Positive", negative_label = "Negative"))
+  }
+}
+top_all <- bind_rows(TOP); write.csv(top_all, file.path(WFOUT, "tables/top_spearman_edges.csv"), row.names = FALSE)
+```
+
+```{r spearman-top-table}
+kable(top_all %>% group_by(level, Group) %>% summarise(n_edges = n(), median_abs_rho = median(Abs_Spearman_rho), min_FDR_BH = min(FDR_BH), n_FDR_lt_0.05 = sum(FDR_BH < 0.05), .groups = "drop"),
+      digits = 3, caption = "Top-K edges per group (FDR_BH is computed only within the DIABLO-selected pairs of that group: a supervised subset, not the full hypothesis family).")
+```
+
+## All-pairs correlation table with formal CA-vs-NP contrast (stats-spearman)
+
+`spearman_pairs_table()` evaluates **all** prevalent taxa x all metabolites (full hypothesis family; BH over every pair), with rho in all / CA / NP, Bonett-Wright CIs, partial rho controlling for group, and the contrast Delta rho = rho_CA - rho_NP (Bonett-Wright z, permutation of group labels on within-group normal scores, stratified bootstrap CI). Preprocessing here is the leakage-free `learn_*`/`apply_*` fitted on the 45 samples. Evidence classes: A within-group FDR < 0.05; B between-group FDR < 0.05; C exploratory.
+
+```{r pairs}
+PAIRS <- list()
+for (lvl in LV) {
+  raw <- get_raw_matrices(mode, lvl); Xm <- apply_mgx_preproc(learn_mgx_preproc(raw$R), raw$R); Xe <- apply_metabo_preproc(learn_metabo_preproc(raw$M), raw$M)
+  grp <- as.character(raw$Y[rownames(Xm)])
+  PAIRS[[lvl]] <- spearman_pairs_table(Xm, Xe, grp, diablo_selected_vars(D[[lvl]]$final, "metagenomics"), diablo_selected_vars(D[[lvl]]$final, "metabolomics"),
+                                       B_perm = params$B_perm, B_boot = params$B_boot, seed = SEED, cores = params$cores)
+  write.csv(PAIRS[[lvl]], file.path(WFOUT, "tables", paste0("pairs_", lvl, "_", mode, ".csv")), row.names = FALSE)
+  old <- file.path(RES, "correlations", paste0("pairs_", lvl, "_", mode, ".csv"))
+  if (file.exists(old) && params$B_perm == 5000 && params$B_boot == 1000 && params$cores == 18) {
+    o <- read.csv(old); chk(isTRUE(all.equal(PAIRS[[lvl]]$p_delta_perm, o$p_delta_perm, tolerance = 1e-9)) && isTRUE(all.equal(PAIRS[[lvl]]$rho_CA, o$rho_CA, tolerance = 1e-9)),
+                            paste0("pairs (", lvl, "): equal to the stored correlations table (rho and permutation p)")) }
+}
+ev <- bind_rows(lapply(LV, function(l) PAIRS[[l]] %>% count(evidence_class) %>% mutate(level = l, .before = 1)))
+kable(ev, caption = "Number of taxon-metabolite pairs per evidence class (FDR over the full family of pairs).")
+summ <- bind_rows(lapply(LV, function(l) { P <- PAIRS[[l]]; tibble(level = l, n_pairs = nrow(P), sig_CA = sum(P$FDR_CA < .05), sig_NP = sum(P$FDR_NP < .05), sig_delta_perm = sum(P$FDR_delta_perm < .05),
+  min_FDR_delta = min(P$FDR_delta_perm), n_in_DIABLO_set = sum(P$in_DIABLO_set), sig_NP_subset = sum(P$FDR_NP_subset < .05, na.rm = TRUE)) }))
+kable(summ, digits = 4, caption = "Significant pairs at FDR < 0.05 (full family) and within the DIABLO subset.")
+```
+
+```{r pairs-plots, fig.width=11, fig.height=5.5}
+print(wrap_plots(lapply(LV, function(l) plot_rho_scatter_CA_NP(PAIRS[[l]], title = paste0(l, ": ", nrow(PAIRS[[l]]), " pairs (FDR over the full family)"))), nrow = 1) + plot_layout(guides = "collect") & theme(legend.position = "bottom"))
+top_delta <- bind_rows(lapply(LV, function(l) PAIRS[[l]] %>% filter(in_DIABLO_set) %>% slice_max(abs(delta_rho), n = 12) %>% mutate(level = l)))
+print(plot_delta_rho_forest(top_delta %>% mutate(taxon = paste0(taxon, " (", level, ")"))))
+```
+
+# 4. Preprocessing used inside the validation (leakage-free) vs original (analysis-diablo)
+
+```{r preproc-compare}
+raw <- get_raw_matrices(mode, "family"); tr <- names(raw$Y)[c(TRUE, FALSE)]; te <- setdiff(names(raw$Y), tr)    # alternating split, only to illustrate train/test application
+ppm <- learn_mgx_preproc(raw$R[tr, ]); ppe <- learn_metabo_preproc(raw$M[tr, ])
+Ctr <- apply_mgx_preproc(ppm, raw$R[tr, ]); Cte <- apply_mgx_preproc(ppm, raw$R[te, ]); Mte <- apply_metabo_preproc(ppe, raw$M[te, ])
+chk(identical(colnames(Ctr), colnames(Cte)) && identical(colnames(Mte), ppe$features), "preprocessing: features learned on training are applied unchanged to held-out samples")
+kable(tibble(step = c("prevalence filter (>= 1% in >= 2 samples)", "pseudocount + CLR", "nzv filter", "metabolomics quantile reference, glog min.val, mean/sd, nzv"),
+             original = "learned on all 45 (microbiota) / 54 (metabolomics) samples", leakage_free = "learned on the training samples of each outer fold only"),
+      caption = "Where each data-dependent quantity is learned.")
+```
+
+# 5. Validation by nested CV, permutation and stability (analysis- / stats- / plot-cv-bootstrap)
+
+Outer loop: 5-fold stratified CV repeated R times on shared partitions; inner loop tunes keepX on the training part; all preprocessing is learned inside the training part (`fit_predict_fold`). Uncertainty is given as the SD across CV repeats **and** as a stratified bootstrap over *participants* (predictions of one participant across repeats are not independent observations).
+
+```{r nested-cv, eval = params$recompute_nested_cv}
+## Re-run (long). Output is written to R_workflow_output, never over the stored revision results.
+NCV <- list()
+for (lvl in LV) { rw <- get_raw_matrices(mode, lvl); parts <- make_partitions(rw$Y, params$R_outer)
+  for (m in c("diablo", "mgx", "meta")) { if (m == "meta" && lvl != LV[1]) next
+    res <- run_nested_cv(m, rw, rw$Y, parts, params$inner_nrepeat, cores = params$cores)
+    NCV[[paste(m, lvl, sep = "_")]] <- list(res = res, pred = assemble_predictions(res, rw$Y), R = params$R_outer, samples = names(rw$Y), Y = rw$Y)
+    saveRDS(NCV[[paste(m, lvl, sep = "_")]], file.path(WFOUT, "tables", paste0("nestedcv_", m, "_", lvl, "_", mode, ".rds"))) } }
+NCV_DIR <- file.path(WFOUT, "tables")
+```
+
+```{r nested-cv-read, eval = !params$recompute_nested_cv}
+NCV_DIR <- file.path(RES, "validation/nested_cv")      # stored nested-CV predictions (50 repeats x 5 folds, hyperparameters tuned inside each training fold)
+```
+
+```{r cv-metrics}
+spec <- tribble(~model, ~level, ~name, ~pred, ~lab,
+  "diablo", "family", "DIABLO (integrated, comp 1-2)", "score", "label", "diablo", "genus", "DIABLO (integrated, comp 1-2)", "score", "label",
+  "mgx", "family", "Microbiota only (sPLS-DA)", "score", "label", "mgx", "genus", "Microbiota only (sPLS-DA)", "score", "label",
+  "meta", "family", "Metabolomics only (sPLS-DA)", "score", "label") %>% filter(level %in% LV)
+SUMS <- list(); rows <- list()
+for (i in seq_len(nrow(spec))) { s <- spec[i, ]; f <- file.path(NCV_DIR, paste0("nestedcv_", s$model, "_", s$level, "_", mode, ".rds")); M <- cv_pred_matrices(f, s$pred, s$lab); if (is.null(M)) next
+  S <- cv_summarise_model(M, NB = 2000L); SUMS[[paste(s$name, s$level, sep = "|")]] <- S; rows[[i]] <- S$summary %>% mutate(model = s$name, level = s$level, R_repeats = M$R, .before = 1) }
+cvtab <- bind_rows(rows); write.csv(cvtab, file.path(WFOUT, "tables/cv_metrics_summary.csv"), row.names = FALSE)
+kable(cvtab %>% filter(metric %in% c("BER", "AUROC", "sens", "spec")) %>% mutate(value = sprintf("%.3f [%.3f-%.3f]", mean, boot_lo, boot_hi)) %>% dplyr::select(model, level, metric, value) %>% pivot_wider(names_from = metric, values_from = value),
+      caption = "Out-of-fold metrics (mean over CV repeats; 95% stratified bootstrap CI over participants). CA = case class.")
+chk(nrow(cvtab) > 0 && !anyNA(cvtab$mean), "cv: out-of-fold metrics computed without NA")
+```
+
+```{r cv-paired}
+pc <- bind_rows(lapply(LV, function(l) { a <- SUMS[[paste("DIABLO (integrated, comp 1-2)", l, sep = "|")]]
+  bind_rows(lapply(c("Microbiota only (sPLS-DA)", "Metabolomics only (sPLS-DA)"), function(nm) { b <- SUMS[[paste(nm, if (grepl("Metab", nm)) "family" else l, sep = "|")]]
+    if (is.null(a) || is.null(b)) return(NULL); cv_paired_comparison(a, b) %>% mutate(level = l, A = "DIABLO", B = nm, .before = 1) })) }))
+kable(pc, digits = 3, caption = "Paired comparison (same partitions and bootstrap resamples). Integration is evaluated as classification gain; this is different from biological coherence between layers.")
+```
+
+```{r cv-plots, fig.width=11, fig.height=5}
+app <- apparent %>% filter(Component == 1) %>% transmute(level, Block, AUROC_apparent_original_def = AUROC)
+cvp <- cvtab %>% filter(metric == "AUROC") %>% transmute(model, level, AUROC_mean = mean, AUROC_boot_lo = boot_lo, AUROC_boot_hi = boot_hi)
+p_oof <- plot_oof_vs_apparent(cvp, app); print(p_oof); save_fig(p_oof, file.path(WFOUT, "figures/oof_vs_apparent"), 11, 5)
+```
+
+## Label permutation (stored)
+
+`run_label_permutation()` repeats the whole nested procedure on permuted labels (it is not re-run here: computationally heavy). The stored p-values use the same statistic on both sides (mean AUROC over 5 CV repeats):
+
+```{r perm-stored}
+pf <- file.path(RES, "validation/cv_permutation_pvalues_consistent_corrected.csv")
+if (file.exists(pf)) kable(read.csv(pf) %>% dplyr::select(model, level, B, R, obs_T5_mean, null_T5_mean, P_AUROC_T5_median, P_AUROC_T5_min, P_AUROC_T5_max, P_BER_T5_median), digits = 4, caption = "Stored permutation p-values (read from file; not recomputed in this report).") else cat("Stored permutation table not found.")
+```
+
+## Stability of selected variables
+
+```{r stability, fig.width=10, fig.height=8}
+FS <- list(); JC <- list()
+for (lvl in LV) { f <- file.path(NCV_DIR, paste0("nestedcv_diablo_", lvl, "_", mode, ".rds")); if (!file.exists(f)) next
+  st <- feature_selection_stability(readRDS(f), "diablo", lvl); FS[[lvl]] <- st$freq; JC[[lvl]] <- st$jaccard }
+FSall <- bind_rows(FS); write.csv(FSall, file.path(WFOUT, "tables/feature_selection_frequency.csv"), row.names = FALSE)
+kable(bind_rows(JC), digits = 3, caption = "Stability of the selected SETS (mean pairwise Jaccard between fits of different CV repeats). Family and genus are two resolutions of the same data.")
+print(plot_feature_stability(FSall, n_top = 12))
+```
+
+# 6. Robustness of the Spearman networks (analysis-cv-bootstrap)
+
+Stratified bootstrap (CA and NP resampled separately) of the original edge-selection rule with the node set held fixed (DIABLO selection is **not** repeated here; its instability is reported in section 5). Edge re-selection frequency measures stability of the *selection algorithm*, not the significance of the association.
+
+```{r network-bootstrap, fig.width=9, fig.height=4.5}
+NB <- list(); CONTR <- list(); THR <- list(); LOO <- list()
+for (lvl in LV) {
+  raw <- get_raw_matrices(mode, lvl); Xm <- apply_mgx_preproc(learn_mgx_preproc(raw$R), raw$R); Xe <- apply_metabo_preproc(learn_metabo_preproc(raw$M), raw$M); grp <- as.character(raw$Y[rownames(Xm)])
+  tx <- intersect(diablo_selected_vars(D[[lvl]]$final, "metagenomics"), colnames(Xm)); mt <- intersect(diablo_selected_vars(D[[lvl]]$final, "metabolomics"), colnames(Xe))
+  NB[[lvl]]    <- network_bootstrap(Xm, Xe, grp, tx, mt, K = params$K_edges, B = params$B_boot, seed = SEED, cores = params$cores)
+  CONTR[[lvl]] <- network_contrast_bootstrap(Xm, Xe, grp, tx, mt, K = params$K_edges, B = params$B_boot, seed = SEED, cores = params$cores) %>% mutate(level = lvl, .before = 1)
+  THR[[lvl]]   <- network_threshold_sensitivity(Xm, Xe, grp, tx, mt) %>% mutate(level = lvl, .before = 1)
+  LOO[[lvl]]   <- network_loo_influence(Xm, Xe, grp, tx, mt, K = params$K_edges) %>% mutate(level = lvl, .before = 1)
+}
+eb <- bind_rows(lapply(LV, function(l) NB[[l]]$edges %>% mutate(level = l)))
+for (nm in c("edges", "nodes", "global")) write.csv(bind_rows(lapply(LV, function(l) NB[[l]][[nm]] %>% mutate(level = l))), file.path(WFOUT, "tables", paste0("network_bootstrap_", nm, ".csv")), row.names = FALSE)
+kable(eb %>% filter(in_original_topK) %>% group_by(level, group) %>% summarise(n_edges = n(), median_freq = median(boot_freq_in_topK), min_freq = min(boot_freq_in_topK), frac_freq_ge_0.5 = mean(boot_freq_in_topK >= 0.5), frac_boot_CI_excl_0 = mean(boot_ci_excludes_0), .groups = "drop"),
+      digits = 3, caption = "Bootstrap re-selection frequency of the original top-K edges.")
+print(plot_edge_bootstrap(eb))
+```
+
+```{r network-tables}
+kable(bind_rows(CONTR), digits = 3, caption = "Network-level contrast CA - NP (paired stratified bootstrap). A CI that includes 0 means no statistical evidence of a difference; visual differences are not tests.")
+kable(bind_rows(THR), digits = 3, caption = "Sensitivity to a pre-specified grid of |rho| thresholds (no retrospective choice).")
+kable(bind_rows(LOO) %>% group_by(level, group) %>% summarise(min_jaccard = min(jaccard_edges), median_jaccard = median(jaccard_edges), most_influential = left_out[which.min(jaccard_edges)], .groups = "drop"), digits = 3, caption = "Leave-one-out influence on the edge set.")
+```
+
+# 7. Reproducibility
+
+```{r repro}
+chk_tab <- tibble(check = CHECKS); kable(chk_tab, caption = "Automatic checks executed in this report.")
+if (any(grepl("FAIL", CHECKS))) warning("Some automatic checks FAILED - see table above.")
+kable(tibble(parameter = names(unlist(params)), value = as.character(unlist(params))), caption = "Report parameters.")
+cat("Seed:", SEED, "| RNG:", paste(RNGkind(), collapse = "/"), "\n")
+writeLines(capture.output(sessionInfo()), file.path(WFOUT, "sessionInfo_workflow.txt"))
+```
+
+```{r session}
+sessionInfo()
+```

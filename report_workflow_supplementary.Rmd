@@ -1,0 +1,147 @@
+---
+title: "Bioinformatics Hub Report - Revision workflow map, supplementary tables and node-level exploratory figures"
+output:
+  html_document:
+    css: biohub_style.css
+    toc: true
+    toc_float: true
+params:
+  job_id: "2026_00035"
+  top_n: 20            # pairs shown per panel in the exploratory figures
+  alpha_nominal: 0.05  # NOMINAL P of the CA-NP contrast (no multiplicity control; exploratory)
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.align = "center", out.width = "95%", dpi = 110)
+suppressMessages({ library(tidyverse); library(knitr); library(patchwork) })
+PROJ <- "/mnt/data/facility/2026_00035"; REV <- file.path(PROJ, "Revision_Manuscript"); WFR <- file.path(PROJ, "response_reviewer/scripts/R_workflow"); SCRDIR <- file.path(REV, "02_R_scripts")
+SUPP <- file.path(PROJ, "response_reviewer/supplementary_material"); WFOUT <- file.path(PROJ, "R_workflow_output")
+for (d in c("tables", "figures")) dir.create(file.path(WFOUT, d), recursive = TRUE, showWarnings = FALSE)
+for (s in c("analysis-supplementary", "stats-supplementary", "plot-cv-bootstrap", "plot-supplementary")) source(file.path(WFR, paste0(s, ".R")))
+CHECKS <- character(); chk <- function(ok, msg) { CHECKS <<- c(CHECKS, sprintf("[%s] %s", if (isTRUE(ok)) "OK  " else "FAIL", msg)); invisible(ok) }
+```
+
+# Purpose and scope
+
+This report is the **map** of the revision work of project 2026_00035. It does three things: (1) it orders every script of `Revision_Manuscript/02_R_scripts/` by workflow stage, (2) it exports the supplementary tables to CSV, and (3) it reproduces the node-level exploratory figures (Fig. 6 and Supp. Fig. 5) with the functions of the *supplementary* branch of `R_workflow/`. The DIABLO, Spearman and nested-CV / bootstrap analyses themselves are run in `report_workflow_general.Rmd`.
+
+Rules that apply throughout:
+
+* No CA-NP contrast reaches FDR < 0.05. Every asterisk in this report uses the **nominal** P of the contrast and is **exploratory** (23,023 pairs: many nominal hits are expected by chance).
+* The degree of a node (number of connections) is descriptive; nodes have no P value of their own, only edges and pair contrasts do.
+* DIABLO-selected features were chosen with the CA/NP labels, so correlations among them are exploratory.
+* Nothing is simulated: every number is read from the supplementary tables or recomputed from them.
+
+# 1. Workflow map of the numbered scripts
+
+The scripts are numbered by order of creation. The table groups them by **analytical stage**; the order of the stages is the order of the study (data -> validation -> correlations -> networks -> confounders -> figures and tables -> verification -> documents). The function scripts of `R_workflow/` (analysis- / stats- / plot- layers) are listed at the end.
+
+```{r map}
+STAGES <- list(
+  "0. Data integrity and shared setup" = c("00_setup.R", "00_data_integrity_16S.R", "13_16S_correction_report.R", "16_export_processed_matrices.R", "20_check_normalisation_45_vs_54.R"),
+  "1. Preprocessing and baseline reproduction" = c("01_data_preprocessing.R", "10_baseline_reproduction.R", "12_supp_comparison.R", "41_regenerate_diablo_set_flags.R", "41b_baselineSet_objects.R", "diablo_ber_helpers.R", "run_asis_sensitivity.sh"),
+  "2. DIABLO validation (nested CV, permutation, comparison)" = c("02_diablo_nested_cv.R", "03_model_comparison.R", "03_permutation.R", "03b_permutation_consistent.R", "03c_permutation_consistent_pvalues.R", "11_audit_deltaAUROC_permutation.R", "14_integration_value.R", "23_supp_fig_apparent_vs_cv.R", "24_supp_fig_apparent_ROC_original.R", "39_learning_curve_train_fraction.R", "42_check_permutation_reproducibility.R", "43_independent_check_deltaAUROC.R", "run_nested_cv_main.sh", "run_permutations.sh", "run_permutations_consistent.sh", "run_learning_curve.sh"),
+  "3. Stability of selected variables" = c("04_feature_stability.R", "40_permutation_selection_frequency.R", "40b_permutation_selection_summary.R"),
+  "4. Spearman correlations and CA-NP contrast" = c("05_differential_correlations.R", "05b_delta_rho_validity.R", "05c_exact_bootstrap_CI.R", "51_univariate_nominal_counts.R", "59_correlation_metrics_tables.R", "83_exploratory_delta_table.R", "84_chk_counts.R", "85_show_delta_table.R"),
+  "5. Networks and their robustness" = c("06_network_bootstrap.R", "22_diablo_network_values.R", "29_networks_general_vs_diablo.R", "29_networks_general_vs_diablo_baselineSet.R", "30_figure_global_significant_pairs.R", "30_figure_global_significant_pairs_baselineSet.R", "31_group_signal_by_block.R", "55_network_figures_unified_style.R", "56_louvain_stability.R", "57_edge_stability_top60.R", "58_loo_threshold_top60.R", "60_figure6_group_networks_top60.R", "71_check_fig_edges.R", "76_check_top30_vs_original_html.R", "77_group_networks_top30_variant.R", "82_group_networks_top30_scaled.R", "run_top30_networks.sh"),
+  "6. Confounders, design sensitivity and sample influence" = c("08_confounder_analysis.R", "17_sex_adjustment_limma.R", "18_edge_contrast_sexadj.R", "19_sex_effect_global_test.R", "23_sample_outliers_influence.R", "26_sex_formal_test.R", "26_sex_formal_test_baselineSet.R", "27_diablo_selection_aware_contrast.R", "27_diablo_selection_aware_contrast_baselineSet.R", "35_design_sensitivity.R", "35b_design_fulldata_baselineKeepX.R", "36_design_priority_features.R", "36_design_priority_features_baselineKeepX.R", "37_isorhamnetin_check.R", "37_isorhamnetin_check_baselineKeepX.R", "38_comp2_before_after.R", "38_comp2_before_after_baselineKeepX.R", "39_latent_variable_shift.R", "39_latent_variable_shift_baselineKeepX.R", "78_counterfactual_dorea_ucg005_M41.R", "run_sexadj_contrast.sh"),
+  "7. Manuscript figures" = c("09_figures_tables.R", "21_figures_600dpi.R", "70_manuscript_figures_1_to_5.R"),
+  "8. Supplementary tables and data" = c("05b_verify_supplementary_tables.R", "61_tableS6_cited_associations.R", "62_build_tableS6_xlsx.py", "63_merge_tableS4_and_trim_S6.py", "64_tableS5_all_DIABLO_pairs.R", "65_build_tableS5_xlsx.py", "66_tableS6_all_pairs_network_membership.R", "67_build_tableS6_xlsx_all_pairs.py", "68_build_tableS7_sex_adjustment_xlsx.py", "69_build_tableS7_simple.py", "73_export_supplementary_data.py", "74_reorder_format_supplementary_tables.py", "86_chk_S4.R", "87_merge_supp_tables.py"),
+  "9. Node-level exploratory figures (Fig. 6 / Supp. Fig. 5)" = c("89_top20_delta_rho_plot.R", "90_node_degree_fig6_suppfig5.R", "91_node_degree_figure.R", "92_node_max_delta.R", "79_caption_stats_top30.R", "80_caption_pairs_top30.R"),
+  "10. Verification of cited numbers" = c("15_verify_claims.R", "24_verify_response_numbers.R", "24b_verify_response_numbers.R", "24c_verify_response_numbers.R", "24d_verify_response_numbers.R", "24d_verify_response_numbers_baselineSet.R", "28_verify_new_numbers.R", "32_verify_global_network_numbers.R", "32_verify_global_network_numbers_baselineSet.R", "50_letter_numbers.R"),
+  "11. Manuscript and response documents" = c("25_build_response_docx.js", "25b_fix_docx_fonttable.py", "33_build_reviewer_comments_docx.js", "34_build_combined_docx.js", "45_build_response_docs.js", "52_build_stats_tables.py", "53_build_letter.py", "54_build_letter_v3.py", "72_build_response_R2_docx.py", "75_make_draft_v2_1.py", "81_build_manuscript_V2_2.py", "88_build_manuscript_V3.py"))
+smap <- tibble(stage = rep(names(STAGES), lengths(STAGES)), script = unlist(STAGES, use.names = FALSE))
+on_disk <- list.files(SCRDIR)
+chk(!anyDuplicated(smap$script), "map: no script assigned to two stages")
+chk(setequal(smap$script, on_disk), sprintf("map: the %d files of 02_R_scripts are all assigned (missing: %s; not on disk: %s)", length(on_disk), paste(setdiff(on_disk, smap$script), collapse = ", "), paste(setdiff(smap$script, on_disk), collapse = ", ")))
+first_line <- function(f) { L <- readLines(file.path(SCRDIR, f), warn = FALSE, n = 12); L <- L[nzchar(trimws(L)) & !grepl("^#!", L)]; if (!length(L)) return(""); sub("^(#+|//|\"\"\")\\s*", "", sub("^\\s+", "", L[1])) }
+smap <- smap %>% mutate(order = as.integer(sub("^([0-9]+).*", "\\1", script)), description = substr(vapply(script, first_line, ""), 1, 150)) %>% arrange(factor(stage, names(STAGES)), order, script)
+for (s in names(STAGES)) { cat("\n\n## ", s, "\n\n", sep = ""); print(kable(smap %>% filter(stage == s) %>% select(script, description))) }
+```
+
+```{r map-write, include=FALSE}
+write.csv(smap %>% select(stage, script, description), file.path(WFOUT, "tables", "script_workflow_map.csv"), row.names = FALSE)
+```
+
+## Function scripts (`R_workflow/`)
+
+| Layer | diablo | spearman | cv-bootstrap | supplementary |
+|---|---|---|---|---|
+| analysis | `analysis-diablo.R` | `analysis-spearman.R` | `analysis-cv-bootstrap.R` | `analysis-supplementary.R` |
+| stats | `stats-diablo.R` | `stats-spearman.R` | `stats-cv-bootstrap.R` | `stats-supplementary.R` |
+| plot | `plot-diablo.R` | `plot-spearman.R` | `plot-cv-bootstrap.R` | `plot-supplementary.R` |
+
+Plotting functions inherited from the original project (`plot_functions.R`) are in `plot-diablo.R` (verbatim, with the line range in the header).
+
+# 2. Supplementary tables to CSV
+
+`Supplementary_tables_COMPACT_v3.xlsx` has three sheets (Table S1, S2, S3). Each is exported with `xlsx_sheets_to_csv()`: the first row is the title / footnote of the table and the header is the second row.
+
+```{r csv}
+xl <- file.path(SUPP, "Supplementary_tables_COMPACT_v3.xlsx")
+ex <- xlsx_sheets_to_csv(xl, file.path(WFOUT, "tables", "supplementary_tables_csv"))
+kable(ex, caption = "Exported sheets (rows include the title row).")
+ref <- file.path(SUPP, "supplementary_tables_csv")
+same <- vapply(ex$file, function(f) { a <- read.csv(file.path(WFOUT, "tables", "supplementary_tables_csv", f), header = FALSE, colClasses = "character", na.strings = NULL, check.names = FALSE)
+  b <- read.csv(file.path(ref, f), header = FALSE, colClasses = "character", na.strings = NULL, check.names = FALSE)
+  if (!identical(dim(a), dim(b))) return(FALSE)
+  num <- suppressWarnings(matrix(as.numeric(as.matrix(a)), nrow(a))); numb <- suppressWarnings(matrix(as.numeric(as.matrix(b)), nrow(b)))
+  isn <- !is.na(num) & !is.na(numb); all(a[!isn] == b[!isn]) && all(abs(num[isn] - numb[isn]) <= 1e-9 * pmax(1, abs(numb[isn]))) }, TRUE)
+chk(all(same), "csv: the exported sheets equal the CSV delivered in supplementary_material/supplementary_tables_csv (text identical, numbers to 1e-9 relative)")
+```
+
+# 3. Node-level exploratory figures
+
+```{r data}
+d <- read_pairs_S3(xl)
+kable(d %>% count(Level, name = "pairs"), caption = "All taxon-metabolite pairs in Table S3 (checks: 23,023 rows, no NA in Delta rho, Delta rho = rho_CA - rho_NP).")
+chk(nrow(d) == 23023L, "data: Table S3 has 23,023 pairs")
+chk(!any(d$FDR_delta < 0.05), "data: no CA-NP contrast with FDR < 0.05 (min FDR = " %>% paste0(signif(min(d$FDR_delta), 3), ")"))
+```
+
+## 3.1 Node degree (nodes drawn in Fig. 6 and Supp. Fig. 5)
+
+```{r degree}
+deg <- node_degree_table(d)
+write.csv(deg, file.path(WFOUT, "tables", "Node_degree_Fig6_SuppFig5.csv"), row.names = FALSE)
+kable(deg %>% group_by(Figure, Level, Group) %>% summarise(edges = first(n_edges_total), nodes = n(), top_node = node[1], top_degree = degree[1], .groups = "drop"), caption = "Edges (30 per panel), nodes and highest-degree node per panel. Degree is descriptive.")
+ref90 <- file.path(REV, "05_supplementary/exploratory/Node_degree_Fig6_SuppFig5.csv")
+if (file.exists(ref90)) { r90 <- read.csv(ref90); chk(nrow(r90) == nrow(deg) && all(r90$degree == deg$degree) && all(r90$node == deg$node), "degree: identical to the table stored by script 90") }
+```
+
+## 3.2 Connection with the largest |Delta rho| per node
+
+```{r maxdelta, fig.width=12, fig.height=8}
+mx <- node_max_delta_table(d)
+write.csv(mx, file.path(WFOUT, "tables", "Node_max_delta_rho_Fig6_SuppFig5.csv"), row.names = FALSE)
+kable(mx %>% group_by(Figure, Level) %>% summarise(nodes = n(), distinct_pairs = n_distinct(paste(pmin(node, partner), pmax(node, partner))), max_abs_delta = max(abs(delta)), min_abs_delta = min(abs(delta)), n_asterisk = sum(marker == "*"), .groups = "drop"), digits = 3,
+      caption = "Per figure and level. n_asterisk = connections with nominal P of the contrast < 0.05 (exploratory).")
+ref92 <- file.path(REV, "05_supplementary/exploratory/Node_max_delta_rho_Fig6_SuppFig5.csv")
+if (file.exists(ref92)) { r92 <- read.csv(ref92); chk(nrow(r92) == nrow(mx) && isTRUE(all.equal(r92$delta, mx$delta)) && all(r92$partner == mx$partner), "max-delta: identical to the table stored by script 92") }
+for (fg in c("Fig6", "SuppFig5")) { p <- plot_node_max_delta(mx, fg, params$top_n); print(p)
+  save_fig(p, file.path(WFOUT, "figures", paste0(fg, "_node_max_delta_rho")), 12, 8) }
+```
+
+**Reading.** Bars are the Spearman rho in CA (blue) and NP (orange) for the connection of each node with the largest |Delta rho| among the edges drawn for that node in the CA or NP panel of the figure. An asterisk between the bars marks nominal P < 0.05 for the CA-NP contrast; none of these contrasts survives FDR. A pair is drawn once even if both nodes selected it. The top `r params$top_n` pairs per level are shown.
+
+## 3.3 Top pairs by |Delta rho| over all pairs of Table S3
+
+These pairs are **not** restricted to the nodes of Fig. 6; most of them are not nodes of that figure.
+
+```{r top, fig.width=12, fig.height=8}
+tp <- top_delta_pairs(d, n = params$top_n, alpha = params$alpha_nominal)
+kable(d %>% filter(P_delta < params$alpha_nominal) %>% count(Level, name = "pairs_with_nominal_P_lt_0.05"), caption = "Pairs with nominal P of the contrast < 0.05 (before taking the top).")
+write.csv(tp %>% arrange(Level, desc(abs(delta))) %>% select(Level, Taxon, Metabolite, rho_CA, rho_NP, delta, P_delta), file.path(WFOUT, "tables", "Top_abs_delta_rho_CA_vs_NP_by_level.csv"), row.names = FALSE)
+p <- plot_top_delta_pairs(tp); print(p)
+save_fig(p, file.path(WFOUT, "figures", "Top20_delta_rho_CA_vs_NP"), 12, 8)
+```
+
+# 4. Reproducibility
+
+```{r repro}
+kable(tibble(check = CHECKS), caption = "Automatic checks executed in this report.")
+if (any(grepl("FAIL", CHECKS))) warning("Some automatic checks FAILED - see table above.")
+kable(tibble(parameter = names(unlist(params)), value = as.character(unlist(params))), caption = "Report parameters.")
+writeLines(capture.output(sessionInfo()), file.path(WFOUT, "sessionInfo_workflow_supplementary.txt"))
+sessionInfo()
+```

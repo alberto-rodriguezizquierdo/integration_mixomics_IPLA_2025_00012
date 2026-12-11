@@ -1,0 +1,36 @@
+body {
+  font-family: Arial, Helvetica, sans-serif;
+  color: #4A4A4A;
+  line-height: 1.55;
+}
+
+h1, h2, h3 {
+  color: #4A4A4A;
+}
+
+h1 {
+  border-bottom: 2px solid #7FAF3A;
+  padding-bottom: 0.2em;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 1.2em;
+}
+
+table th {
+  background: #7FAF3A;
+  color: white;
+  padding: 8px;
+  text-align: left;
+}
+
+table td {
+  padding: 8px;
+  border: 1px solid #D9D9D9;
+}
+
+table tr:nth-child(even) {
+  background: #F3F3F3;
+}
